@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pyo
+*.sav
+*.spec
+build/
+dist/
+frames/
