@@ -135,26 +135,45 @@ def read_rgb(lib):
     return top, bot
 
 
-# --------------------------------------------- 순수 파이썬 PNG 인코더 ----
-def write_png(path, width, height, rgb):
-    """RGB 바이트 -> PNG 파일 (zlib + struct 만 사용, 외부 라이브러리 0)."""
-    stride = width * 3
-    raw = bytearray()
-    for y in range(height):
-        raw.append(0)                              # 필터 없음
-        raw += rgb[y * stride:(y + 1) * stride]
+# --------------------------------------------- 순수 파이썬 PNG/PPM 인코더 ----
+def rgb_to_png(raw, w, h, level=6):
+    """RGB888(raw, w*h*3바이트) -> PNG bytes (zlib + struct 만 사용, 외부 라이브러리 0).
+
+    Tk 8.6 의 tk.PhotoImage(data=png_bytes, format="png") 에 바로 넣을 수 있는 8bit RGB PNG.
+    """
+    stride = w * 3
+    if len(raw) != stride * h:
+        raise ValueError("rgb_to_png: %d바이트가 필요하지만 %d바이트" % (stride * h, len(raw)))
+    scan = bytearray()
+    for y in range(h):
+        scan.append(0)                              # 필터 없음 (None)
+        scan += raw[y * stride:(y + 1) * stride]
 
     def chunk(tag, data):
         body = tag + data
         return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
 
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)   # 8bit RGB
-    png = (b"\x89PNG\r\n\x1a\n"
-           + chunk(b"IHDR", ihdr)
-           + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
-           + chunk(b"IEND", b""))
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)   # 8bit RGB
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(scan), level))
+            + chunk(b"IEND", b""))
+
+
+def rgb_to_ppm(raw, w, h):
+    """RGB888(raw, w*h*3바이트) -> 바이너리 PPM(P6) bytes.
+
+    Tk 8.6 의 tk.PhotoImage(data=ppm_bytes, format="ppm") 에 그대로 넣는 용도.
+    """
+    if len(raw) != w * h * 3:
+        raise ValueError("rgb_to_ppm: %d바이트가 필요하지만 %d바이트" % (w * h * 3, len(raw)))
+    return b"P6\n%d %d\n255\n" % (w, h) + raw
+
+
+def write_png(path, width, height, rgb):
+    """RGB 바이트 -> PNG 파일 (rgb_to_png 로 인코딩, zlib + struct 만 사용)."""
     with open(path, "wb") as f:
-        f.write(png)
+        f.write(rgb_to_png(rgb, width, height, 9))
 
 
 def combine_screens(top, bot, scale=2, gap=8):
@@ -407,13 +426,50 @@ def run_gui():
     bot_label = tk.Label(root, borderwidth=0, highlightthickness=0, bg="#181a22", cursor="crosshair")
     bot_label.pack()
 
-    PPM_HEADER = b"P6\n%d %d\n255\n" % (W, H)
+    # Tk 8.6 PhotoImage 는 base64 문자열로 넘긴 P6 PPM 은 알아보지 못한다(Windows 실기 보고).
+    # 그래서 3단 안전 구조로 화면을 만든다:
+    #   1순위  PPM(P6) raw bytes + format="ppm"       (base64 없이 바이트 그대로)
+    #   2순위  rgb_to_png() raw bytes + format="png"  (표준 라이브러리만 쓰는 PNG 폴백)
+    #   3순위  그 PNG 를 base64 문자열로 (Tk 8.6 은 PNG 는 자동으로 알아본다)
+    # 한 번 성공한 단계는 기억해 두고, 다음 프레임부터는 그 단계부터 시도한다.
+    photo_path = {"step": 1, "pixel_ok": False}
+
+    def valid_photo(img, raw):
+        """크기 확인 + 첫 성공 때 한 번만 픽셀 3개를 원본 RGB 와 대조."""
+        if img.width() != W or img.height() != H:
+            return False
+        if not photo_path["pixel_ok"]:
+            for x, y in ((0, 0), (W // 2, H // 2), (W - 1, H - 1)):
+                o = (y * W + x) * 3
+                if tuple(img.get(x, y)) != (raw[o], raw[o + 1], raw[o + 2]):
+                    return False
+            photo_path["pixel_ok"] = True
+        return True
+
+    def make_photo(raw):
+        """RGB888 bytes -> tk.PhotoImage (3단 안전 구조)."""
+        if photo_path["step"] == 1:
+            try:
+                img = tk.PhotoImage(data=rgb_to_ppm(raw, W, H), format="ppm")
+                if valid_photo(img, raw):
+                    return img
+            except tk.TclError:
+                pass
+            photo_path["step"] = 2
+        png = rgb_to_png(raw, W, H, 1)          # 폴백은 속도를 위해 압축 level 1
+        if photo_path["step"] == 2:
+            try:
+                img = tk.PhotoImage(data=png, format="png")
+                if valid_photo(img, raw):
+                    return img
+            except tk.TclError:
+                pass
+            photo_path["step"] = 3
+        return tk.PhotoImage(data=base64.b64encode(png).decode("ascii"))
 
     def to_photo(ptr):
-        """C 프레임버퍼(RGB) -> PPM -> tk PhotoImage -> 2배 확대."""
-        ppm = PPM_HEADER + ctypes.string_at(ptr, RGB_BYTES)
-        # tkinter PhotoImage 는 base64 문자열 데이터(PPM/GIF/PNG)를 지원한다.
-        img = tk.PhotoImage(data=base64.b64encode(ppm).decode("ascii"))
+        """C 프레임버퍼(RGB) -> tk PhotoImage -> 2배 확대."""
+        img = make_photo(ctypes.string_at(ptr, RGB_BYTES))
         return img.zoom(SCALE, SCALE) if SCALE != 1 else img
 
     # --- 입력 상태 ---
